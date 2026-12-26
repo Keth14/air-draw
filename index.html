@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Air Draw — paint with light using your hand</title>
+<meta name="description" content="Pinch in front of your camera and paint glowing lines in the air. Your drawing turns in 3D. Runs on your device.">
+<meta property="og:title" content="Air Draw">
+<meta property="og:description" content="Paint with light, in the air, with your hand.">
+<meta name="theme-color" content="#05040b">
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <canvas id="stage" width="1080" height="1920" role="img" aria-label="Your light painting. Pinch thumb and finger in front of the camera, or drag, to draw."></canvas>
+  <h1>air<span>draw</span></h1>
+  <nav class="brushes" aria-label="Brush">
+    <button data-brush="neon" aria-pressed="true" aria-label="Neon brush"></button>
+    <button data-brush="fire" aria-pressed="false" aria-label="Fire brush"></button>
+    <button data-brush="star" aria-pressed="false" aria-label="Stardust brush"></button>
+    <button data-brush="prism" aria-pressed="false" aria-label="Rainbow brush"></button>
+  </nav>
+  <div class="bar">
+    <button id="cam" class="main">Use my hand</button>
+    <button id="rec">Record</button>
+    <button id="undo">Undo</button>
+    <button id="wipe">Clear</button>
+    <button id="snap">Photo</button>
+    <button id="share" hidden>Send it</button>
+  </div>
+  <p id="status" role="status" aria-live="polite"></p>
+  <a class="privacy" href="privacy.html">Privacy</a>
+</main>
+<script src="vendor/hands/hands.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
