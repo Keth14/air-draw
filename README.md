@@ -1,9 +1,11 @@
 # Air Draw
 
+**Try it: https://keth14.github.io/air-draw/**
+
 Paint with light in the air, using your hand and your camera.
 
-- **Pinch** thumb and finger to draw. Both hands work.
-- **Hold an open palm** for a second and the drawing bursts into sparks.
+- **Pinch** thumb and finger to draw. Both hands work. Pinch on a colour to switch brush.
+- **Hold a wide open palm still** for about two seconds and the drawing bursts into sparks. Undo brings it back.
 - **Drop your hands** and the drawing turns in 3D. Move closer to or away from the camera while drawing to add depth.
 - Four brushes: neon, fire, stardust, rainbow.
 - Record up to 60 seconds, or save a photo.

@@ -16,13 +16,13 @@ const BRUSH = {
 };
 let brush = 'neon', strokes = [], sparks = [], travelled = 0;
 const pens = new Map();           // id -> stroke being drawn
-let demo = true, hands = [], seenAt = 0, palmSince = 0, yaw = 0, spinFrom = 0, camOn = false;
+let demo = true, hands = [], seenAt = 0, palm = null, yaw = 0, spinFrom = 0, camOn = false, trash = null;
 
 /* ---------- strokes ---------- */
 const total = () => strokes.reduce((n, s) => n + s.pts.length, 0);
 function endDemo() { if (demo) { demo = false; strokes = []; sparks = []; pens.clear(); } }
 function penDown(id, p) {
-  endDemo(); flatten();
+  endDemo(); yaw = 0; trash = null;
   const s = { brush, pts: [{ ...p, s: travelled }] };
   strokes.push(s); pens.set(id, s);
 }
@@ -36,11 +36,6 @@ function penMove(id, p) {
   while (total() > MAX_POINTS) strokes[0].pts.length > 2 ? strokes[0].pts.splice(0, 2) : strokes.shift();
 }
 function penUp(id) { pens.delete(id); }
-function flatten() { // after a 3D turn, keep drawing on what is on screen
-  if (!yaw) return;
-  for (const s of strokes) s.pts = s.pts.map(p => { const q = project(p); return { x: q.x, y: q.y, z: 0, s: p.s }; });
-  yaw = 0;
-}
 function project(p) {
   if (!yaw) return { x: p.x, y: p.y, k: 1 };
   const x = p.x - centre.x, z = p.z || 0, c = Math.cos(yaw), n = Math.sin(yaw);
@@ -59,9 +54,14 @@ function emit(x, y, z, kind, s, n, burst = 0) {
 }
 function scatter() {
   if (!strokes.length) return;
-  flatten();
-  for (const s of strokes) for (let i = 0; i < s.pts.length; i += 2) { const p = s.pts[i]; emit(p.x, p.y, 0, s.brush, p.s, 1, 420); }
-  strokes = []; pens.clear(); demo = false;
+  for (const s of strokes) for (let i = 0; i < s.pts.length; i += 2) { const p = project(s.pts[i]); emit(p.x, p.y, 0, s.brush, s.pts[i].s, 1, 420); }
+  trash = demo ? null : strokes; // Undo brings it back
+  strokes = []; pens.clear(); demo = false; yaw = 0;
+}
+function undo() {
+  if (demo) return endDemo();
+  if (trash && !strokes.length) { strokes = trash; trash = null; return; }
+  strokes.pop(); pens.clear();
 }
 
 /* ---------- hands ---------- */
@@ -72,30 +72,48 @@ function cover() { // video -> canvas, filling the frame
   const k = Math.max(W / video.videoWidth, H / video.videoHeight);
   return { w: video.videoWidth * k, h: video.videoHeight * k, x: (W - video.videoWidth * k) / 2, y: (H - video.videoHeight * k) / 2 };
 }
+const brushDots = () => [...document.querySelectorAll('[data-brush]')];
+function brushAt(p) { // lets a pinch pick a brush, without touching the screen
+  const b = cv.getBoundingClientRect(), k = Math.max(b.width / W, b.height / H);
+  const x = b.left + (b.width - W * k) / 2 + p.x * k, y = b.top + (b.height - H * k) / 2 + p.y * k;
+  return brushDots().find(el => { const r = el.getBoundingClientRect(); return Math.hypot(x - r.x - r.width / 2, y - r.y - r.height / 2) < r.width * .8; });
+}
+const GRACE = 220; // a hand lost for a moment keeps its line
+let nextId = 0;
 function onHands(res) {
-  const box = cover(), now = performance.now(), found = res.multiHandLandmarks || [];
-  const next = found.map((lm, i) => {
-    const pt = q => ({ x: W - (box.x + q.x * box.w), y: box.y + q.y * box.h });
-    const P = lm.map(pt), id = res.multiHandedness?.[i]?.label || String(i);
+  const box = cover(), now = performance.now(), free = [...hands], next = [];
+  for (const lm of res.multiHandLandmarks || []) {
+    const P = lm.map(q => ({ x: W - (box.x + q.x * box.w), y: box.y + q.y * box.h }));
     const size = dist(P[0], P[9]) || 1, pinch = dist(P[4], P[8]) / size;
-    const old = hands.find(h => h.id === id);
-    const down = old?.down ? pinch < .5 : pinch < .32; // two thresholds stop flicker
     const raw = { x: (P[4].x + P[8].x) / 2, y: (P[4].y + P[8].y) / 2, z: clamp((size - 260) * 1.4, -350, 350) };
-    const f = old ? clamp(dist(old.tip, raw) / 90, .25, .85) : 1; // smooth when slow, quick when fast
-    const tip = old ? { x: old.tip.x + (raw.x - old.tip.x) * f, y: old.tip.y + (raw.y - old.tip.y) * f, z: old.tip.z + (raw.z - old.tip.z) * .3 } : raw;
-    const open = !down && [8, 12, 16, 20].every(t => dist(P[t], P[0]) > dist(P[t - 2], P[0]) * 1.18) && pinch > .9 && dist(P[8], P[20]) > size * .85;
-    return { id, P, tip, down, open };
-  });
-  for (const h of next) {
-    if (h.down && !pens.has(h.id)) penDown(h.id, h.tip);
-    else if (h.down) penMove(h.id, h.tip);
-    else penUp(h.id);
+    // same hand as last time = the nearest one (left/right labels flicker)
+    let old = null;
+    for (const h of free) if (dist(h.tip, raw) < 420 && (!old || dist(h.tip, raw) < dist(old.tip, raw))) old = h;
+    if (old) free.splice(free.indexOf(old), 1);
+    // two thresholds and two frames in a row, so it does not flicker
+    const want = old?.down ? pinch < .52 : pinch < .34, count = want !== !!old?.down ? (old?.count || 0) + 1 : 0;
+    const down = count >= 2 ? want : !!old?.down;
+    const f = old ? clamp(dist(old.tip, raw) / 90, .25, .85) : 1;
+    const tip = old ? { x: old.tip.x + (raw.x - old.tip.x) * f, y: old.tip.y + (raw.y - old.tip.y) * f, z: old.tip.z + (raw.z - old.tip.z) * .2 } : raw;
+    const open = !down && pinch > .9 && [8, 12, 16, 20].every(t => dist(P[t], P[0]) > dist(P[t - 2], P[0]) * 1.2) && dist(P[8], P[20]) > size * .95;
+    next.push({ id: old ? old.id : 'h' + nextId++, P, tip, down, count: count >= 2 ? 0 : count, open, size, at: now, picked: down && old?.picked });
   }
-  for (const h of hands) if (!next.some(n => n.id === h.id)) penUp(h.id);
+  for (const h of next) {
+    const was = hands.find(o => o.id === h.id)?.down;
+    if (h.down && !was) {
+      const dot = brushAt(h.tip);
+      if (dot) { dot.click(); h.picked = true; } else penDown(h.id, h.tip);
+    } else if (h.down && !h.picked) pens.has(h.id) ? penMove(h.id, h.tip) : penDown(h.id, h.tip);
+    else if (!h.down) penUp(h.id);
+  }
+  for (const h of free) now - h.at < GRACE ? next.push(h) : penUp(h.id);
   hands = next;
   if (next.length) seenAt = now;
-  if (next.some(h => h.open) && strokes.length && !demo) palmSince ||= now; else palmSince = 0;
-  if (palmSince && now - palmSince > 1100) { scatter(); palmSince = 0; }
+  // clearing needs a wide open hand held still, so a relaxed hand does not wipe the art
+  const flat = next.find(h => h.open && h.at === now);
+  if (!flat || demo || !strokes.length || pens.size) palm = null;
+  else if (!palm || dist(palm.at, flat.P[9]) > flat.size * .35) palm = { at: flat.P[9], since: now };
+  else if (now - palm.since > 1600) { scatter(); palm = null; }
 }
 async function startCamera() {
   const btn = $('#cam'); btn.disabled = true;
@@ -113,7 +131,8 @@ async function startCamera() {
   try {
     if (!tracker) {
       tracker = new Hands({ locateFile: f => `vendor/hands/${f}` });
-      tracker.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5 });
+      tracker.setOptions({ maxNumHands: 2, modelComplexity: matchMedia('(pointer: coarse)').matches ? 0 : 1, // lighter model on phones
+         minDetectionConfidence: .6, minTrackingConfidence: .5 });
       tracker.onResults(onHands);
       await tracker.initialize();
     }
@@ -143,22 +162,27 @@ function trace(g, pts) { // smooth curve through the midpoints
   for (let i = 1; i < pts.length - 1; i++) g.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2);
   const l = pts[pts.length - 1]; g.lineTo(l.x + .01, l.y);
 }
+function ink(s, pts, now) { // colour flows along the line as a gradient
+  const B = BRUSH[s.brush], t = now / 6;
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const p of pts) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  const g = pctx.createLinearGradient(x0, y0, x1 + 1, y1 + 1);
+  for (let i = 0; i <= 6; i++) g.addColorStop(i / 6, B.colour(pts[0].s + t + i * (s.brush === 'prism' ? 190 : 55)));
+  return g;
+}
 function paintStrokes(now) {
   pctx.clearRect(0, 0, W, H);
-  pctx.lineCap = 'round'; pctx.lineJoin = 'round'; pctx.globalCompositeOperation = 'lighter';
+  pctx.lineCap = 'round'; pctx.lineJoin = 'round'; pctx.globalCompositeOperation = 'source-over';
   for (const s of strokes) {
-    const pts = s.pts.map(p => ({ ...project(p), s: p.s })), B = BRUSH[s.brush];
-    // short runs so colour can travel along the line
-    for (let i = 0; i < pts.length; i += 6) {
-      const run = pts.slice(Math.max(0, i - 1), i + 7);
-      if (!run.length) continue;
-      const k = run[0].k, colour = B.colour(run[0].s + now / 6), pulse = 1 + .12 * Math.sin(run[0].s / 60 - now / 180);
-      trace(pctx, run); pctx.strokeStyle = colour;
-      pctx.globalAlpha = .16; pctx.lineWidth = 44 * k * pulse; pctx.stroke();
-      pctx.globalAlpha = .75; pctx.lineWidth = 17 * k * pulse; pctx.stroke();
-      pctx.strokeStyle = '#fff'; pctx.globalAlpha = .85; pctx.lineWidth = (s.brush === 'star' ? 3 : 6) * k; pctx.stroke();
-    }
-    if (Math.random() < .5 * B.rate && pts.length) { const i = Math.random() * s.pts.length | 0, p = pts[i]; emit(p.x, p.y, 0, s.brush, p.s, 1); }
+    if (!s.pts.length) continue;
+    const pts = s.pts.map(p => ({ ...project(p), s: p.s }));
+    const k = pts.reduce((a, p) => a + p.k, 0) / pts.length, pulse = 1 + .06 * Math.sin(now / 260 + pts[0].s);
+    trace(pctx, pts); pctx.strokeStyle = ink(s, pts, now);
+    pctx.globalAlpha = .18; pctx.lineWidth = 46 * k * pulse; pctx.stroke();
+    pctx.globalAlpha = .4; pctx.lineWidth = 28 * k * pulse; pctx.stroke();
+    pctx.globalAlpha = 1; pctx.lineWidth = 16 * k; pctx.stroke();
+    pctx.strokeStyle = '#fff'; pctx.globalAlpha = .7; pctx.lineWidth = (s.brush === 'star' ? 3 : 4.5) * k; pctx.stroke();
+    if (Math.random() < .5 * BRUSH[s.brush].rate) { const i = Math.random() * pts.length | 0; emit(pts[i].x, pts[i].y, 0, s.brush, pts[i].s, 1); }
   }
   pctx.globalAlpha = 1;
 }
@@ -193,7 +217,7 @@ function overlay(now) {
     for (const [i, p] of h.P.entries()) { ctx.globalAlpha = i === 4 || i === 8 ? .9 : .28; ctx.beginPath(); ctx.arc(p.x, p.y, i === 4 || i === 8 ? 9 : 5, 0, 7); ctx.fill(); }
     ctx.globalAlpha = 1; ctx.strokeStyle = BRUSH[brush].colour(now / 3); ctx.lineWidth = 5;
     ctx.beginPath(); ctx.arc(h.tip.x, h.tip.y, h.down ? 20 : 34, 0, 7); ctx.stroke();
-    if (h.open && palmSince) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 9; ctx.beginPath(); ctx.arc(h.P[9].x, h.P[9].y, 90, -1.57, -1.57 + clamp((now - palmSince) / 1100) * 6.283); ctx.stroke(); }
+    if (h.open && palm) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 9; ctx.beginPath(); ctx.arc(h.P[9].x, h.P[9].y, 90, -1.57, -1.57 + clamp((now - palm.since) / 1600) * 6.283); ctx.stroke(); }
   }
   if (camOn && !strokes.length && !sparks.length) coach(now);
 }
@@ -224,7 +248,7 @@ function frame(now) {
     spinFrom ||= now;
     if (!yaw) { const xs = strokes.flatMap(s => s.pts.map(p => p.x)); centre = { x: (Math.min(...xs) + Math.max(...xs)) / 2 }; }
     yaw = .75 * Math.sin((now - spinFrom) / 1300) || 1e-6;
-  } else { spinFrom = 0; if (hands.length) yaw = 0; }
+  } else { spinFrom = 0; yaw = Math.abs(yaw) < .02 ? 0 : yaw * Math.pow(.002, dt); } // ease back to face you
   backdrop(now);
   paintStrokes(now); paintSparks(dt);
   bctx.clearRect(0, 0, 135, 240); bctx.drawImage(paintLayer, 0, 0, 135, 240);
@@ -261,7 +285,7 @@ $('#rec').addEventListener('click', () => {
 });
 $('#snap').addEventListener('click', () => cv.toBlob(b => { keep(new File([b], 'air-draw.png', { type: 'image/png' })); say('Photo saved.'); }));
 $('#share').addEventListener('click', () => navigator.share({ files: [lastFile] }).catch(() => {}));
-$('#undo').addEventListener('click', () => { if (demo) return endDemo(); strokes.pop(); pens.clear(); });
+$('#undo').addEventListener('click', undo);
 $('#wipe').addEventListener('click', scatter);
 document.querySelectorAll('[data-brush]').forEach(b => b.addEventListener('click', () => {
   brush = b.dataset.brush;
