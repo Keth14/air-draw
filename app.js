@@ -1,260 +1,282 @@
 'use strict';
 const $ = s => document.querySelector(s);
 const cv = $('#stage'), ctx = cv.getContext('2d');
-const W = 1080, H = 1920, MAX_POINTS = 6000, REC_MAX = 60;
+const W = 1080, H = 1920, CX = 540, CY = 880, REC_MAX = 60;
+const S = matchMedia('(pointer: coarse)').matches ? 2 / 3 : 1; // fewer pixels on phones keeps it fluid
+cv.width = W * S; cv.height = H * S; ctx.scale(S, S);
 const make = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
-const paintLayer = make(W, H), pctx = paintLayer.getContext('2d');
+const done = make(W * S, H * S), dctx = done.getContext('2d'); dctx.scale(S, S);
 const bloom = make(135, 240), bctx = bloom.getContext('2d');
 const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const say = (t, ms = 2600) => { $('#status').textContent = t; clearTimeout(say.t); if (ms) say.t = setTimeout(() => { $('#status').textContent = ''; }, ms); };
 
 const BRUSH = {
-  neon: { colour: s => `hsl(${188 + 45 * Math.sin(s / 260)} 100% 60%)`, rise: 30, rate: .5 },
-  fire: { colour: s => `hsl(${18 + 22 * Math.sin(s / 90)} 100% 55%)`, rise: -260, rate: 3 },
-  star: { colour: s => `hsl(${262 + 20 * Math.sin(s / 200)} 90% 76%)`, rise: 14, rate: 2.2 },
-  prism: { colour: s => `hsl(${(s / 3.2) % 360} 100% 62%)`, rise: 40, rate: .8 }
+  prism: ['#fff36b', '#ff4fa3', '#9d5cff', '#32d6ff', '#4dffb0', '#fff36b'],
+  neon: ['#c8fff4', '#2ee6ff', '#3478ff', '#7b3dff', '#2ee6ff'],
+  fire: ['#fff3a0', '#ffb01f', '#ff5a14', '#e8173f', '#ff8a1f'],
+  star: ['#ffffff', '#d7c8ff', '#ff9be0', '#a9b8ff', '#ffffff']
 };
-let brush = 'neon', strokes = [], sparks = [], travelled = 0;
-const pens = new Map();           // id -> stroke being drawn
-let demo = true, hands = [], seenAt = 0, palm = null, yaw = 0, spinFrom = 0, camOn = false, trash = null;
+const FOLDS = { mandala: 8, wings: 1, free: 1 };
+let brush = 'prism', mode = 'mandala';
+let strokes = [], trash = null, sparks = [], angle = 0, demo = true, camOn = false, idleSince = 0, dirty = true;
+const pens = new Map(); // id -> {stroke, x, y, tx, ty}
 
-/* ---------- strokes ---------- */
-const total = () => strokes.reduce((n, s) => n + s.pts.length, 0);
-function endDemo() { if (demo) { demo = false; strokes = []; sparks = []; pens.clear(); } }
+/* ---------- symmetry ---------- */
+const turn = (p, a) => { const c = Math.cos(a), s = Math.sin(a), x = p.x - CX, y = p.y - CY; return { x: CX + x * c - y * s, y: CY + x * s + y * c }; };
+function copies(mode, draw, g) { // repeat one path as the mode asks
+  const n = FOLDS[mode], flips = mode === 'free' ? [1] : [1, -1];
+  for (let i = 0; i < n; i++) for (const f of flips) {
+    g.save(); g.translate(CX, CY); g.rotate(i * 6.28318 / n); g.scale(f, 1); g.translate(-CX, -CY); draw(g); g.restore();
+  }
+}
+function pathOf(pts) { // smooth curve through the midpoints
+  const p = new Path2D(); p.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length - 1; i++) p.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2);
+  const l = pts[pts.length - 1]; p.lineTo(l.x + .01, l.y);
+  return p;
+}
+function ink(g, name) { // colour depends on distance from the centre
+  const grad = g.createRadialGradient(CX, CY, 0, CX, CY, 760), c = BRUSH[name];
+  c.forEach((col, i) => grad.addColorStop(i / (c.length - 1), col));
+  return grad;
+}
+function paintStroke(g, s) {
+  if (!s.pts.length) return;
+  const path = pathOf(s.pts), thin = s.mode === 'mandala' ? .7 : 1;
+  g.lineCap = g.lineJoin = 'round'; g.strokeStyle = ink(g, s.brush);
+  for (const [width, alpha] of [[40, .12], [22, .3], [10, 1]]) {
+    g.lineWidth = width * thin; g.globalAlpha = alpha; copies(s.mode, x => x.stroke(path), g);
+  }
+  g.strokeStyle = '#fff'; g.globalAlpha = .65; g.lineWidth = 3 * thin; copies(s.mode, x => x.stroke(path), g);
+  g.globalAlpha = 1;
+}
+function redraw() { // finished strokes are painted once and reused, which keeps frames fast
+  dctx.clearRect(0, 0, W, H);
+  const live = new Set([...pens.values()].map(p => p.stroke));
+  for (const s of strokes) if (!live.has(s)) paintStroke(dctx, s);
+  dirty = false;
+}
+
+/* ---------- pens ---------- */
+function endDemo() { if (demo) { demo = false; strokes = []; pens.clear(); angle = 0; dirty = true; } }
 function penDown(id, p) {
-  endDemo(); yaw = 0; trash = null;
-  const s = { brush, pts: [{ ...p, s: travelled }] };
-  strokes.push(s); pens.set(id, s);
+  endDemo();
+  const stroke = { brush, mode, pts: [turn(p, -angle)] };
+  strokes.push(stroke); if (strokes.length > 60) strokes.shift();
+  pens.set(id, { stroke, x: p.x, y: p.y, tx: p.x, ty: p.y });
 }
-function penMove(id, p) {
-  const s = pens.get(id); if (!s) return;
-  const last = s.pts[s.pts.length - 1], d = Math.hypot(p.x - last.x, p.y - last.y);
-  if (d < 6) return;
-  travelled += d;
-  s.pts.push({ ...p, s: travelled });
-  emit(p.x, p.y, p.z, s.brush, travelled, BRUSH[s.brush].rate * 1.6);
-  while (total() > MAX_POINTS) strokes[0].pts.length > 2 ? strokes[0].pts.splice(0, 2) : strokes.shift();
+function grow(pen) {
+  const q = turn(pen, -angle), pts = pen.stroke.pts;
+  if (dist(pts[pts.length - 1], q) < 6 || pts.length > 900) return;
+  pts.push(q);
+  if (pts.length === 8) trash = null; // a real new line replaces what was cleared; a stray dot does not
+  if (Math.random() < .35) emit(pen.x, pen.y, 1);
 }
-function penUp(id) { pens.delete(id); }
-function project(p) {
-  if (!yaw) return { x: p.x, y: p.y, k: 1 };
-  const x = p.x - centre.x, z = p.z || 0, c = Math.cos(yaw), n = Math.sin(yaw);
-  const rx = x * c + z * n, rz = z * c - x * n, k = 1800 / (1800 - rz);
-  return { x: centre.x + rx * k, y: H / 2 + (p.y - H / 2) * k, k };
+function penUp(id, cut) {
+  const pen = pens.get(id); if (!pen) return;
+  if (cut && pen.stroke.pts.length > cut + 3) pen.stroke.pts.length = cut; // drop the hook made while letting go
+  if (pen.stroke.pts.length < 3) strokes.splice(strokes.indexOf(pen.stroke), 1);
+  pens.delete(id); dirty = true;
 }
-let centre = { x: W / 2 };
 
 /* ---------- sparks ---------- */
-function emit(x, y, z, kind, s, n, burst = 0) {
-  for (let i = 0; i < n + (Math.random() < n % 1); i++) {
-    if (sparks.length > 900) sparks.shift();
-    const a = Math.random() * 6.283, v = 20 + Math.random() * (burst || 90);
-    sparks.push({ x, y, z, kind, colour: BRUSH[kind].colour(s + Math.random() * 120), vx: Math.cos(a) * v, vy: Math.sin(a) * v, age: 0, life: .5 + Math.random() * 1.1, r: 2 + Math.random() * 6 });
+function emit(x, y, n, speed = 120) {
+  for (let i = 0; i < n; i++) {
+    if (sparks.length > 420) sparks.shift();
+    const a = Math.random() * 6.283, v = 20 + Math.random() * speed, c = BRUSH[brush];
+    sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, age: 0, life: .5 + Math.random(), r: 2 + Math.random() * 5, c: c[Math.random() * c.length | 0] });
   }
 }
 function scatter() {
   if (!strokes.length) return;
-  for (const s of strokes) for (let i = 0; i < s.pts.length; i += 2) { const p = project(s.pts[i]); emit(p.x, p.y, 0, s.brush, s.pts[i].s, 1, 420); }
-  trash = demo ? null : strokes; // Undo brings it back
-  strokes = []; pens.clear(); demo = false; yaw = 0;
+  for (const s of strokes) for (let i = 0; i < s.pts.length; i += 3) { const p = turn(s.pts[i], angle); emit(p.x, p.y, 1, 500); }
+  trash = demo ? null : strokes; strokes = []; pens.clear(); demo = false; dirty = true;
 }
 function undo() {
   if (demo) return endDemo();
-  if (trash && !strokes.length) { strokes = trash; trash = null; return; }
-  strokes.pop(); pens.clear();
+  if (trash) { strokes = trash; trash = null; } else strokes.pop();
+  pens.clear();
+  dirty = true;
 }
 
 /* ---------- hands ---------- */
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
-let tracker = null, facing = 'user';
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-function cover() { // video -> canvas, filling the frame
-  const k = Math.max(W / video.videoWidth, H / video.videoHeight);
-  return { w: video.videoWidth * k, h: video.videoHeight * k, x: (W - video.videoWidth * k) / 2, y: (H - video.videoHeight * k) / 2 };
+const small = make(360, 640), sctx = small.getContext('2d');
+let tracker = null, facing = 'user', hands = [], palm = null, dwell = null, nextId = 0;
+function cover(w = video.videoWidth, h = video.videoHeight) {
+  const k = Math.max(W / w, H / h);
+  return { w: w * k, h: h * k, x: (W - w * k) / 2, y: (H - h * k) / 2 };
 }
-const brushDots = () => [...document.querySelectorAll('[data-brush]')];
-function brushAt(p) { // lets a pinch pick a brush, without touching the screen
+class Euro { // One Euro filter: steady when slow, quick when fast
+  constructor(v) { this.v = v; this.d = 0; }
+  next(v, dt) {
+    const alpha = cut => 1 / (1 + 1 / (6.283 * cut * dt));
+    this.d += alpha(2) * ((v - this.v) / dt - this.d);
+    this.v += alpha(1.0 + .04 * Math.abs(this.d)) * (v - this.v);
+    return this.v + this.d * .04; // aim slightly ahead to make up for camera delay
+  }
+}
+function pose(P) { // which gesture is this hand making?
+  const out = (tip, mid, k = 1.15) => dist(P[tip], P[0]) > dist(P[mid], P[0]) * k;
+  const index = out(8, 6), others = [out(12, 10), out(16, 14), out(20, 18)];
+  if (index && !others[0] && others.filter(Boolean).length <= 1) return 'point';
+  if (index && others.every(Boolean) && dist(P[8], P[20]) > dist(P[0], P[9]) * .95) return 'open';
+  return 'rest';
+}
+function targetAt(p) { // is the finger over a brush or mode button?
   const b = cv.getBoundingClientRect(), k = Math.max(b.width / W, b.height / H);
   const x = b.left + (b.width - W * k) / 2 + p.x * k, y = b.top + (b.height - H * k) / 2 + p.y * k;
-  return brushDots().find(el => { const r = el.getBoundingClientRect(); return Math.hypot(x - r.x - r.width / 2, y - r.y - r.height / 2) < r.width * .8; });
+  return [...document.querySelectorAll('[data-brush],[data-mode]')].find(el => { const r = el.getBoundingClientRect(); return x > r.left - 8 && x < r.right + 8 && y > r.top - 8 && y < r.bottom + 8; });
 }
-const GRACE = 220; // a hand lost for a moment keeps its line
-let nextId = 0;
 function onHands(res) {
   const box = cover(), now = performance.now(), free = [...hands], next = [];
   for (const lm of res.multiHandLandmarks || []) {
-    const P = lm.map(q => ({ x: W - (box.x + q.x * box.w), y: box.y + q.y * box.h }));
-    const size = dist(P[0], P[9]) || 1, pinch = dist(P[4], P[8]) / size;
-    const raw = { x: (P[4].x + P[8].x) / 2, y: (P[4].y + P[8].y) / 2, z: clamp((size - 260) * 1.4, -350, 350) };
-    // same hand as last time = the nearest one (left/right labels flicker)
-    let old = null;
-    for (const h of free) if (dist(h.tip, raw) < 420 && (!old || dist(h.tip, raw) < dist(old.tip, raw))) old = h;
-    if (old) free.splice(free.indexOf(old), 1);
-    // two thresholds and two frames in a row, so it does not flicker
-    const want = old?.down ? pinch < .52 : pinch < .34, count = want !== !!old?.down ? (old?.count || 0) + 1 : 0;
-    const down = count >= 2 ? want : !!old?.down;
-    const f = old ? clamp(dist(old.tip, raw) / 90, .25, .85) : 1;
-    const tip = old ? { x: old.tip.x + (raw.x - old.tip.x) * f, y: old.tip.y + (raw.y - old.tip.y) * f, z: old.tip.z + (raw.z - old.tip.z) * .2 } : raw;
-    const open = !down && pinch > .9 && [8, 12, 16, 20].every(t => dist(P[t], P[0]) > dist(P[t - 2], P[0]) * 1.2) && dist(P[8], P[20]) > size * .95;
-    next.push({ id: old ? old.id : 'h' + nextId++, P, tip, down, count: count >= 2 ? 0 : count, open, size, at: now, picked: down && old?.picked });
+    const P = lm.map(q => ({ x: facing === 'user' ? W - (box.x + q.x * box.w) : box.x + q.x * box.w, y: box.y + q.y * box.h }));
+    let h = null;
+    for (const o of free) if (dist(o.tip, P[8]) < 450 && (!h || dist(o.tip, P[8]) < dist(h.tip, P[8]))) h = o;
+    if (h) free.splice(free.indexOf(h), 1);
+    else h = { id: 'h' + nextId++, fx: new Euro(P[8].x), fy: new Euro(P[8].y), tip: P[8], at: now - 60, yes: 0, no: 0, down: false };
+    const dt = clamp((now - h.at) / 1000, .008, .25);
+    h.P = P; h.at = now; h.kind = pose(P); h.tip = { x: h.fx.next(P[8].x, dt), y: h.fy.next(P[8].y, dt) };
+    if (h.kind === 'point') { h.yes++; h.no = 0; } else { h.no++; h.yes = 0; }
+    next.push(h);
   }
   for (const h of next) {
-    const was = hands.find(o => o.id === h.id)?.down;
-    if (h.down && !was) {
-      const dot = brushAt(h.tip);
-      if (dot) { dot.click(); h.picked = true; } else penDown(h.id, h.tip);
-    } else if (h.down && !h.picked) pens.has(h.id) ? penMove(h.id, h.tip) : penDown(h.id, h.tip);
-    else if (!h.down) penUp(h.id);
+    const over = h.kind === 'point' && targetAt(h.tip);
+    if (over) { // hover to choose
+      if (h.down) { penUp(h.id, h.cut); h.down = false; }
+      if (!dwell || dwell.el !== over) dwell = { el: over, since: now, tip: h.tip };
+      else if (now - dwell.since > 550) { over.click(); dwell.since = now + 1e9; }
+      h.yes = 0; h.over = true; continue;
+    }
+    if (h.over) { h.over = false; dwell = null; }
+    const pen = pens.get(h.id);
+    if (h.down && !pen) h.down = false; // cleared or undone mid-line
+    if (!h.down && h.yes >= 2) { h.down = true; penDown(h.id, h.tip); }
+    else if (h.down && pen) {
+      if (h.no === 1) h.cut = pen.stroke.pts.length;
+      if (h.no >= 3) { penUp(h.id, h.cut); h.down = false; }
+      else if (!h.no) { pen.tx = h.tip.x; pen.ty = h.tip.y; }
+    }
   }
-  for (const h of free) now - h.at < GRACE ? next.push(h) : penUp(h.id);
+  for (const h of free) if (now - h.at < 300) next.push(h); else penUp(h.id);
   hands = next;
-  if (next.length) seenAt = now;
-  // clearing needs a wide open hand held still, so a relaxed hand does not wipe the art
-  const flat = next.find(h => h.open && h.at === now);
+  // clearing needs a wide open hand held still
+  const flat = next.find(h => h.kind === 'open' && h.at === now);
   if (!flat || demo || !strokes.length || pens.size) palm = null;
-  else if (!palm || dist(palm.at, flat.P[9]) > flat.size * .35) palm = { at: flat.P[9], since: now };
-  else if (now - palm.since > 1600) { scatter(); palm = null; }
+  else if (!palm || dist(palm.at, flat.P[9]) > dist(flat.P[0], flat.P[9]) * .35) palm = { at: flat.P[9], since: now };
+  else if (now - palm.since > 1800) { scatter(); palm = null; }
 }
 async function startCamera() {
-  const btn = $('#cam'); btn.disabled = true;
-  say('Waking up the camera…', 0);
+  const btn = $('#cam'); btn.disabled = true; say('Waking up the camera…', 0);
   try {
     video.srcObject?.getTracks().forEach(t => t.stop());
     if (!navigator.mediaDevices) throw new Error('no camera api');
-    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 30 } }, audio: false });
     await video.play();
-  } catch (e) {
-    console.warn(e); btn.disabled = false;
-    return say('No camera access. You can still draw with your finger or mouse.', 6000);
-  }
-  camOn = true; endDemo();
+  } catch (e) { console.warn(e); btn.disabled = false; return say('No camera access. You can still draw with your finger or mouse.', 6000); }
+  camOn = true; hands = []; pens.clear(); dirty = true; endDemo();
   try {
     if (!tracker) {
       tracker = new Hands({ locateFile: f => `vendor/hands/${f}` });
-      tracker.setOptions({ maxNumHands: 2, modelComplexity: matchMedia('(pointer: coarse)').matches ? 0 : 1, // lighter model on phones
-         minDetectionConfidence: .6, minTrackingConfidence: .5 });
+      tracker.setOptions({ maxNumHands: 2, modelComplexity: S < 1 ? 0 : 1, minDetectionConfidence: .55, minTrackingConfidence: .5 });
       tracker.onResults(onHands);
       await tracker.initialize();
     }
-    say('');
-    btn.textContent = 'Flip camera'; btn.classList.remove('main'); btn.disabled = false;
+    say('Point one finger to draw', 5000);
+    btn.textContent = 'Flip'; btn.classList.remove('main'); btn.disabled = false;
     if (!startCamera.running) { startCamera.running = true; pump(); }
   } catch (e) { console.error(e); tracker = null; btn.disabled = false; say('Hand tracking could not start here. Draw with your finger instead.', 6000); }
 }
+let lowLight = 0, checked = 0;
 async function pump() {
-  if (video.readyState >= 2 && !document.hidden) { try { await tracker.send({ image: video }); } catch (e) { console.warn(e); } }
+  if (video.readyState >= 2 && !document.hidden) {
+    const k = 480 / Math.max(video.videoWidth, video.videoHeight); // a small copy tracks much faster
+    const w = Math.round(video.videoWidth * k), h = Math.round(video.videoHeight * k);
+    if (small.width !== w || small.height !== h) { small.width = w; small.height = h; }
+    sctx.drawImage(video, 0, 0, w, h);
+    if (performance.now() - checked > 3000) { // tracking suffers in the dark, so say so
+      checked = performance.now();
+      const d = sctx.getImageData(0, 0, w, h).data; let sum = 0;
+      for (let i = 1; i < d.length; i += 160) sum += d[i];
+      lowLight = sum / Math.ceil((d.length - 1) / 160) < 55;
+      if (lowLight && checked > 6000) say('Too dark. Face a light for smoother lines', 2800);
+    }
+    try { await tracker.send({ image: small }); } catch (e) { console.warn(e); }
+  }
   requestAnimationFrame(pump);
 }
 $('#cam').addEventListener('click', () => { if (camOn) facing = facing === 'user' ? 'environment' : 'user'; startCamera(); });
 
 /* ---------- finger / mouse ---------- */
-const at = e => { // the canvas may be cropped to fill a tall screen
-  const b = cv.getBoundingClientRect(), k = Math.max(b.width / W, b.height / H);
-  return { x: (e.clientX - b.left - (b.width - W * k) / 2) / k, y: (e.clientY - b.top - (b.height - H * k) / 2) / k, z: 0 };
-};
+const at = e => { const b = cv.getBoundingClientRect(), k = Math.max(b.width / W, b.height / H); return { x: (e.clientX - b.left - (b.width - W * k) / 2) / k, y: (e.clientY - b.top - (b.height - H * k) / 2) / k }; };
 cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); penDown('p' + e.pointerId, at(e)); });
-cv.addEventListener('pointermove', e => penMove('p' + e.pointerId, at(e)));
+cv.addEventListener('pointermove', e => { const pen = pens.get('p' + e.pointerId); if (pen) { const p = at(e); pen.tx = p.x; pen.ty = p.y; } });
 ['pointerup', 'pointercancel'].forEach(n => cv.addEventListener(n, e => penUp('p' + e.pointerId)));
 
-/* ---------- drawing ---------- */
-function trace(g, pts) { // smooth curve through the midpoints
-  g.beginPath(); g.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length - 1; i++) g.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2);
-  const l = pts[pts.length - 1]; g.lineTo(l.x + .01, l.y);
-}
-function ink(s, pts, now) { // colour flows along the line as a gradient
-  const B = BRUSH[s.brush], t = now / 6;
-  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-  for (const p of pts) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
-  const g = pctx.createLinearGradient(x0, y0, x1 + 1, y1 + 1);
-  for (let i = 0; i <= 6; i++) g.addColorStop(i / 6, B.colour(pts[0].s + t + i * (s.brush === 'prism' ? 190 : 55)));
-  return g;
-}
-function paintStrokes(now) {
-  pctx.clearRect(0, 0, W, H);
-  pctx.lineCap = 'round'; pctx.lineJoin = 'round'; pctx.globalCompositeOperation = 'source-over';
-  for (const s of strokes) {
-    if (!s.pts.length) continue;
-    const pts = s.pts.map(p => ({ ...project(p), s: p.s }));
-    const k = pts.reduce((a, p) => a + p.k, 0) / pts.length, pulse = 1 + .06 * Math.sin(now / 260 + pts[0].s);
-    trace(pctx, pts); pctx.strokeStyle = ink(s, pts, now);
-    pctx.globalAlpha = .18; pctx.lineWidth = 46 * k * pulse; pctx.stroke();
-    pctx.globalAlpha = .4; pctx.lineWidth = 28 * k * pulse; pctx.stroke();
-    pctx.globalAlpha = 1; pctx.lineWidth = 16 * k; pctx.stroke();
-    pctx.strokeStyle = '#fff'; pctx.globalAlpha = .7; pctx.lineWidth = (s.brush === 'star' ? 3 : 4.5) * k; pctx.stroke();
-    if (Math.random() < .5 * BRUSH[s.brush].rate) { const i = Math.random() * pts.length | 0; emit(pts[i].x, pts[i].y, 0, s.brush, pts[i].s, 1); }
-  }
-  pctx.globalAlpha = 1;
-}
-function paintSparks(dt) {
-  pctx.globalCompositeOperation = 'lighter';
-  sparks = sparks.filter(p => (p.age += dt) < p.life);
-  for (const p of sparks) {
-    p.vy += BRUSH[p.kind].rise * dt; p.vx *= .98; p.x += p.vx * dt; p.y += p.vy * dt;
-    const fade = 1 - p.age / p.life, r = p.r * (p.kind === 'star' ? .5 + Math.abs(Math.sin(p.age * 12)) : fade + .3);
-    pctx.globalAlpha = fade; pctx.fillStyle = p.colour;
-    pctx.beginPath(); pctx.arc(p.x, p.y, r, 0, 7); pctx.fill();
-    if (p.kind === 'star' && p.r > 5) { pctx.fillRect(p.x - r * 4, p.y - 1, r * 8, 2); pctx.fillRect(p.x - 1, p.y - r * 4, 2, r * 8); }
-  }
-  pctx.globalAlpha = 1;
-}
-const dust = Array.from({ length: 140 }, () => ({ x: Math.random() * W, y: Math.random() * H, r: .6 + Math.random() * 2.2, v: 8 + Math.random() * 30 }));
+/* ---------- frame ---------- */
+const dust = Array.from({ length: 110 }, () => ({ x: Math.random() * W, y: Math.random() * H, r: .8 + Math.random() * 2, v: 8 + Math.random() * 26 }));
 function backdrop(now) {
   if (camOn && video.readyState >= 2) {
     const b = cover();
-    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1); ctx.drawImage(video, b.x, b.y, b.w, b.h); ctx.restore();
-    ctx.fillStyle = 'rgba(8,4,22,.56)'; ctx.fillRect(0, 0, W, H);
+    ctx.save(); if (facing === 'user') { ctx.translate(W, 0); ctx.scale(-1, 1); } ctx.drawImage(video, b.x, b.y, b.w, b.h); ctx.restore();
+    ctx.fillStyle = lowLight ? 'rgba(8,4,22,.22)' : 'rgba(8,4,22,.55)'; ctx.fillRect(0, 0, W, H);
   } else {
-    ctx.fillStyle = '#05040b'; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = '#b9a8ff';
+    ctx.fillStyle = '#05040b'; ctx.fillRect(0, 0, W, H); ctx.fillStyle = '#b9a8ff';
     for (const d of dust) { ctx.globalAlpha = .2 + .25 * Math.sin(now / 700 + d.x); ctx.beginPath(); ctx.arc(d.x, (d.y - now / 1000 * d.v % H + H) % H, d.r, 0, 7); ctx.fill(); }
     ctx.globalAlpha = 1;
   }
 }
+function ring(x, y, r, colour, width, part = 1) { ctx.strokeStyle = colour; ctx.lineWidth = width; ctx.beginPath(); ctx.arc(x, y, r, -1.57, -1.57 + 6.283 * part); ctx.stroke(); }
 function overlay(now) {
-  for (const h of hands) { // a faint hand of light, brightest where you paint
-    ctx.fillStyle = '#fff';
-    for (const [i, p] of h.P.entries()) { ctx.globalAlpha = i === 4 || i === 8 ? .9 : .28; ctx.beginPath(); ctx.arc(p.x, p.y, i === 4 || i === 8 ? 9 : 5, 0, 7); ctx.fill(); }
-    ctx.globalAlpha = 1; ctx.strokeStyle = BRUSH[brush].colour(now / 3); ctx.lineWidth = 5;
-    ctx.beginPath(); ctx.arc(h.tip.x, h.tip.y, h.down ? 20 : 34, 0, 7); ctx.stroke();
-    if (h.open && palm) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 9; ctx.beginPath(); ctx.arc(h.P[9].x, h.P[9].y, 90, -1.57, -1.57 + clamp((now - palm.since) / 1600) * 6.283); ctx.stroke(); }
+  for (const h of hands) {
+    const pen = pens.get(h.id), x = pen ? pen.x : h.tip.x, y = pen ? pen.y : h.tip.y;
+    ring(x, y, h.kind === 'point' ? 22 : 40, h.down ? '#fff' : '#ffffff77', 5);
+    if (h.down) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 11, 0, 7); ctx.fill(); }
+    if (dwell && h.over) ring(x, y, 52, '#fff', 8, clamp((now - dwell.since) / 550));
+    if (h.kind === 'open' && palm) ring(h.P[9].x, h.P[9].y, 100, '#fff', 10, clamp((now - palm.since) / 1800));
   }
-  if (camOn && !strokes.length && !sparks.length) coach(now);
 }
-function coach(now) { // shows the pinch without words: two dots meet, then a line follows
-  const t = (now / 2200) % 1, gap = 90 * (1 - clamp(t * 3)), move = clamp((t - .4) * 2.2), x = W / 2 - 150 + 300 * move, y = H * .62 - Math.sin(move * Math.PI) * 110;
-  ctx.strokeStyle = '#fff'; ctx.lineWidth = 8; ctx.lineCap = 'round'; ctx.globalAlpha = .7;
-  if (move) { ctx.beginPath(); for (let i = 0; i <= 20; i++) { const m = move * i / 20; ctx.lineTo(W / 2 - 150 + 300 * m, H * .62 - Math.sin(m * Math.PI) * 110); } ctx.stroke(); }
-  ctx.fillStyle = '#fff'; for (const s of [-1, 1]) { ctx.beginPath(); ctx.arc(x, y + s * (gap / 2 + 14), 20, 0, 7); ctx.fill(); }
-  ctx.globalAlpha = 1;
-}
-function heart(t) { // the welcome drawing
-  const n = Math.min(150, Math.floor(t / 2.6 * 150));
-  const s = strokes[0] || (strokes[0] = { brush: 'neon', pts: [] });
+let demoAt = performance.now();
+function play(now) { // the opening mandala draws itself
+  const t = (now - demoAt) / 1000, n = Math.min(120, Math.floor(t * 45));
+  if (!strokes.length) strokes.push({ brush: 'prism', mode: 'mandala', pts: [] });
+  const s = strokes[0];
+  if (s.pts.length >= n) return;
   while (s.pts.length < n) {
-    const a = s.pts.length / 149 * 6.283, x = 16 * Math.sin(a) ** 3, y = 13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a);
-    const p = { x: W / 2 + x * 25, y: H * .46 - y * 25, z: Math.cos(a * 2) * 70, s: s.pts.length * 14 };
-    s.pts.push(p); emit(p.x, p.y, 0, 'neon', p.s, 1);
+    const a = s.pts.length / 119, r = 40 + 400 * a, th = -1.35 + .62 * Math.sin(a * 9.5);
+    s.pts.push({ x: CX + Math.cos(th) * r, y: CY + Math.sin(th) * r });
   }
+  dirty = true;
 }
 let last = performance.now();
-const born = last;
 function frame(now) {
   const dt = Math.min(.05, (now - last) / 1000); last = now;
-  if (demo) heart((now - born) / 1000);
-  // when nobody is painting, the drawing turns so you can see its depth
-  const idle = !pens.size && !hands.length && now - seenAt > 1500 && (demo || camOn) && strokes.length;
-  if (idle) {
-    spinFrom ||= now;
-    if (!yaw) { const xs = strokes.flatMap(s => s.pts.map(p => p.x)); centre = { x: (Math.min(...xs) + Math.max(...xs)) / 2 }; }
-    yaw = .75 * Math.sin((now - spinFrom) / 1300) || 1e-6;
-  } else { spinFrom = 0; yaw = Math.abs(yaw) < .02 ? 0 : yaw * Math.pow(.002, dt); } // ease back to face you
+  if (demo) play(now);
+  const follow = 1 - Math.exp(-dt * 30); // the brush glides to the finger between camera frames
+  for (const pen of pens.values()) { pen.x += (pen.tx - pen.x) * follow; pen.y += (pen.ty - pen.y) * follow; grow(pen); }
+  const idle = !pens.size && strokes.length && strokes.every(s => s.mode === 'mandala') && !hands.some(h => h.kind === 'point');
+  idleSince = idle ? idleSince || now : 0;
+  if (idle && now - idleSince > 900) angle += dt * .22; // finished mandalas turn
+  if (dirty) redraw();
   backdrop(now);
-  paintStrokes(now); paintSparks(dt);
-  bctx.clearRect(0, 0, 135, 240); bctx.drawImage(paintLayer, 0, 0, 135, 240);
-  ctx.globalCompositeOperation = 'lighter'; ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bloom, 0, 0, W, H); ctx.drawImage(paintLayer, 0, 0);
-  ctx.globalCompositeOperation = 'source-over';
+  const art = () => {
+    ctx.save(); ctx.translate(CX, CY); ctx.rotate(angle); ctx.translate(-CX, -CY);
+    ctx.drawImage(done, 0, 0, W, H);
+    for (const pen of pens.values()) paintStroke(ctx, pen.stroke);
+    ctx.restore();
+  };
+  art();
+  bctx.clearRect(0, 0, 135, 240);
+  bctx.save(); bctx.translate(CX / 8, CY / 8); bctx.rotate(angle); bctx.translate(-CX / 8, -CY / 8); bctx.drawImage(done, 0, 0, 135, 240); bctx.restore();
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = .65 + .12 * Math.sin(now / 420); ctx.drawImage(bloom, 0, 0, W, H);
+  sparks = sparks.filter(p => (p.age += dt) < p.life);
+  for (const p of sparks) {
+    p.vx *= .97; p.vy = p.vy * .97 + 40 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    ctx.globalAlpha = 1 - p.age / p.life; ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
   overlay(now);
   requestAnimationFrame(frame);
 }
@@ -287,9 +309,12 @@ $('#snap').addEventListener('click', () => cv.toBlob(b => { keep(new File([b], '
 $('#share').addEventListener('click', () => navigator.share({ files: [lastFile] }).catch(() => {}));
 $('#undo').addEventListener('click', undo);
 $('#wipe').addEventListener('click', scatter);
-document.querySelectorAll('[data-brush]').forEach(b => b.addEventListener('click', () => {
-  brush = b.dataset.brush;
-  document.querySelectorAll('[data-brush]').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
-}));
-addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); $('#undo').click(); } });
+for (const kind of ['brush', 'mode']) {
+  const all = document.querySelectorAll(`[data-${kind}]`);
+  all.forEach(b => b.addEventListener('click', () => {
+    if (kind === 'brush') brush = b.dataset.brush; else { mode = b.dataset.mode; endDemo(); }
+    all.forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+  }));
+}
+addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); } });
 requestAnimationFrame(frame);
